@@ -13,6 +13,10 @@ public final class LsmStore implements AutoCloseable {
     private final FileChannel guard;
     private final FileLock lock;
     private long sequence;
+    private boolean closed;
+    private void ensureOpen() throws IOException {
+        if (closed) throw new IOException("Store closed");
+    }
     public LsmStore(Path dir,int limit) throws IOException {
         if(limit<1) throw new IllegalArgumentException("limit");
         this.dir=dir; this.limit=limit; Files.createDirectories(dir);
@@ -26,6 +30,7 @@ public final class LsmStore implements AutoCloseable {
         } catch(IOException|RuntimeException e){guard.close();throw e;}
     }
     public synchronized void put(String key,String value) throws IOException {
+        ensureOpen();
         Objects.requireNonNull(key); Objects.requireNonNull(value);
         if(key.length()>10000 || value.length()>10000) throw new IllegalArgumentException("Entry too long");
         mem.put(key,value); if(mem.size()>=limit) flush();
@@ -39,10 +44,29 @@ public final class LsmStore implements AutoCloseable {
         }
         return result;
     }
+    private String lookup(Path p, String key) throws IOException {
+        try (var in = new DataInputStream(new BufferedInputStream(Files.newInputStream(p)))) {
+            int n = in.readInt();
+            if (n < 0) throw new IOException("Invalid count");
+            String found = null;
+            String previous = null;
+            for (int i = 0; i < n; i++) {
+                String current = in.readUTF();
+                String value = in.readUTF();
+                if (previous != null && previous.compareTo(current) >= 0) throw new IOException("Unsorted segment");
+                if (current.equals(key)) found = value;
+                previous = current;
+            }
+            if (in.read() != -1) throw new IOException("Trailing bytes");
+            return found;
+        }
+    }
     public synchronized Optional<String> get(String key) throws IOException {
+        ensureOpen();
+        Objects.requireNonNull(key);
         if(mem.containsKey(key)) return Optional.of(mem.get(key));
         for(int i=segments.size()-1;i>=0;i--){
-            String value=read(segments.get(i)).get(key);
+            String value=lookup(segments.get(i), key);
             if(value!=null) return Optional.of(value);
         }
         return Optional.empty();
@@ -61,6 +85,7 @@ public final class LsmStore implements AutoCloseable {
         } finally {Files.deleteIfExists(tmp);}
     }
     public synchronized void flush() throws IOException {
+        ensureOpen();
         if(mem.isEmpty()) return;
         segments.add(write(mem)); mem.clear();
     }
@@ -73,6 +98,7 @@ public final class LsmStore implements AutoCloseable {
         for(Path p:old){Files.delete(p);segments.remove(p);}
     }
     public synchronized void close() throws IOException {
-        try{flush();}finally{try{lock.release();}finally{guard.close();}}
+        if (closed) return;
+        try{flush();}finally{closed = true; try{lock.release();}finally{guard.close();}}
     }
 }
