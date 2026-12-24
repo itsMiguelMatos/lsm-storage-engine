@@ -26,7 +26,8 @@ public final class LsmStore implements AutoCloseable {
             try(var files=Files.list(dir)) {
                 segments.addAll(files.filter(p->p.getFileName().toString().matches("[0-9]{19}\\.sst")).sorted().toList());
             }
-            if(!segments.isEmpty()) sequence=Long.parseLong(segments.get(segments.size()-1).getFileName().toString().substring(0,19))+1;
+            if(!segments.isEmpty()) sequence=Long.parseLong(segments.get(segments.size()-1).getFileName().toString().substring(0,19));
+            if(!segments.isEmpty())sequence=Math.incrementExact(sequence);
         } catch(IOException|RuntimeException e){guard.close();throw e;}
     }
     public synchronized void put(String key,String value) throws IOException {
@@ -39,7 +40,12 @@ public final class LsmStore implements AutoCloseable {
         TreeMap<String,String> result=new TreeMap<>();
         try(var in=new DataInputStream(new BufferedInputStream(Files.newInputStream(p)))) {
             int n=in.readInt(); if(n<0) throw new IOException("Invalid count");
-            for(int i=0;i<n;i++) result.put(in.readUTF(),in.readUTF());
+            String previous=null;
+            for(int i=0;i<n;i++){
+                String key=in.readUTF(),value=in.readUTF();
+                if(previous!=null&&previous.compareTo(key)>=0)throw new IOException("Unsorted segment");
+                result.put(key,value);previous=key;
+            }
             if(in.read()!=-1) throw new IOException("Trailing bytes");
         }
         return result;
@@ -72,7 +78,8 @@ public final class LsmStore implements AutoCloseable {
         return Optional.empty();
     }
     private Path write(Map<String,String> entries) throws IOException {
-        Path target=dir.resolve(String.format(Locale.ROOT,"%019d.sst",sequence++));
+        Path target=dir.resolve(String.format(Locale.ROOT,"%019d.sst",sequence));
+        sequence=Math.incrementExact(sequence);
         Path tmp=Files.createTempFile(dir,"segment-",".tmp");
         try {
             try(var out=new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp)))){
